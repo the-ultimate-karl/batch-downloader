@@ -32,6 +32,12 @@ CURL_BIN = shutil.which("curl.exe") or shutil.which("curl")
 FUCKINGFAST_RE = re.compile(
     r"^https?://(?:www\.)?fuckingfast\.co/(?:f/)?([A-Za-z0-9]+)(?:/go)?(?:#.*)?$"
 )
+FILEKEEPER_RE = re.compile(
+    r"^https?://(?:www\.)?filekeeper\.net/([A-Za-z0-9]+)(?:/[^#]*)?(?:#.*)?$"
+)
+HOSTER_WORKER_LIMITS: list[tuple[re.Pattern[str], str, int]] = [
+    (FILEKEEPER_RE, "Filekeeper.net", 2),
+]
 
 # Concurrency limits (hosts often throttle many parallel connections)
 DEFAULT_WORKERS = 4
@@ -440,16 +446,63 @@ class ProgressTracker:
         self._last_lines = len(lines)
 
 
-def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -> str:
-    # Resolve a fuckingfast.co landing page URL to its direct download URL via HTMX /go
-    match = FUCKINGFAST_RE.match(url)
-    if not match:
-        return url
+def _post_for_header(
+    post_url: str,
+    headers: dict[str, str],
+    header_name: str,
+    timeout: int,
+    data: str | None = None,
+) -> str:
+    # Send a non-redirecting POST and extract a target response header
+    if cffi_requests is not None:
+        resp = cffi_requests.post(
+            post_url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            impersonate="chrome",
+            allow_redirects=False,
+        )
+        target = resp.headers.get(header_name, "").strip()
+        if target:
+            return target
+        raise RuntimeError(
+            f"Missing {header_name} header from {post_url} (HTTP {resp.status_code})"
+        )
 
-    file_id = match.group(1)
+    cmd = [
+        CURL_BIN or "curl",
+        "-sS",
+        "-i",
+        "-X",
+        "POST",
+        post_url,
+        "--connect-timeout",
+        str(timeout),
+    ]
+    for k, v in headers.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if data is not None:
+        cmd.extend(["--data-raw", data])
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0:
+        raise RuntimeError(f"curl resolve failed (exit {res.returncode}): {res.stderr.strip()}")
+
+    prefix = f"{header_name.lower()}:"
+    for line in res.stdout.splitlines():
+        if line.lower().startswith(prefix):
+            target = line.split(":", 1)[1].strip()
+            if target:
+                return target
+
+    first_line = res.stdout.splitlines()[0] if res.stdout.splitlines() else "empty response"
+    raise RuntimeError(f"Missing {header_name} header from {post_url} ({first_line})")
+
+
+def resolve_fuckingfast_url(file_id: str, timeout: int, cookie: str | None = None) -> str:
+    # Resolve a fuckingfast.co landing page URL to its direct download URL via HTMX /go
     page_url = f"https://fuckingfast.co/{file_id}"
     go_url = f"https://fuckingfast.co/f/{file_id}/go"
-
     headers = {
         "User-Agent": USER_AGENT,
         "HX-Request": "true",
@@ -459,46 +512,36 @@ def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -
     }
     if cookie:
         headers["Cookie"] = cookie
+    return _post_for_header(go_url, headers, "Hx-Redirect", timeout)
 
-    if cffi_requests is not None:
-        resp = cffi_requests.post(
-            go_url,
-            headers=headers,
-            timeout=timeout,
-            impersonate="chrome",
-            allow_redirects=False,
-        )
-        target = resp.headers.get("hx-redirect", "").strip()
-        if target:
-            return target
-        raise RuntimeError(
-            f"Missing Hx-Redirect header from {go_url} (HTTP {resp.status_code})"
-        )
 
-    cmd = [
-        CURL_BIN or "curl",
-        "-sS",
-        "-i",
-        "-X",
-        "POST",
-        go_url,
-        "--connect-timeout",
-        str(timeout),
-    ]
-    for k, v in headers.items():
-        cmd.extend(["-H", f"{k}: {v}"])
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if res.returncode != 0:
-        raise RuntimeError(f"curl resolve failed (exit {res.returncode}): {res.stderr.strip()}")
+def resolve_filekeeper_url(file_id: str, timeout: int, cookie: str | None = None) -> str:
+    # Resolve a filekeeper.net URL to its signed direct download URL via POST /download
+    cookie_header = f"lang=english; file_code={file_id}"
+    if cookie:
+        cookie_header = f"{cookie_header}; {cookie}"
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Origin": "https://filekeeper.net",
+        "Referer": "https://filekeeper.net/download",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cookie": cookie_header,
+    }
+    payload = (
+        f"op=download2&id={file_id}&rand=&referer=&method_free=Free+download&down_direct=1"
+    )
+    return _post_for_header("https://filekeeper.net/download", headers, "location", timeout, data=payload)
 
-    for line in res.stdout.splitlines():
-        if line.lower().startswith("hx-redirect:"):
-            target = line.split(":", 1)[1].strip()
-            if target:
-                return target
 
-    first_line = res.stdout.splitlines()[0] if res.stdout.splitlines() else "empty response"
-    raise RuntimeError(f"Missing Hx-Redirect header from {go_url} ({first_line})")
+def resolve_download_url(
+    url: str, timeout: int, cookie: str | None, referer: str | None
+) -> tuple[str, str | None]:
+    # Return (direct_url, effective_referer) for supported hosters or direct URLs
+    if m := FUCKINGFAST_RE.match(url):
+        return resolve_fuckingfast_url(m.group(1), timeout, cookie), referer or "https://fuckingfast.co/"
+    if m := FILEKEEPER_RE.match(url):
+        return resolve_filekeeper_url(m.group(1), timeout, cookie), referer or "https://filekeeper.net/"
+    return url, referer
 
 
 def _download_with_cffi(
@@ -619,14 +662,11 @@ def download_one(
             tracker.add_completed(existing_dest.stat().st_size)
         return ("SKIP", f"{suggested_name} (already exists)")
 
-    is_ff = bool(FUCKINGFAST_RE.match(url))
-    effective_referer = referer or ("https://fuckingfast.co/" if is_ff else None)
-
     for attempt in range(1, retries + 1):
         if tracker and tracker.stopping:
             return ("FAIL", f"{url} -> cancelled")
         try:
-            direct_url = resolve_fuckingfast_url(url, timeout, cookie) if is_ff else url
+            direct_url, effective_referer = resolve_download_url(url, timeout, cookie, referer)
             part_path = output_dir / f"{suggested_name}.part"
             if overwrite and attempt == 1 and part_path.exists():
                 part_path.unlink()
@@ -753,10 +793,40 @@ def download_one(
     return ("FAIL", f"{url} -> exhausted retries")
 
 
+def check_hoster_worker_limits(urls: list[str], args: argparse.Namespace) -> bool:
+    # Warn when any URL belongs to a hoster with a strict per-IP connection cap
+    for pattern, host_name, limit in HOSTER_WORKER_LIMITS:
+        if args.workers <= limit:
+            continue
+        if any(pattern.match(u) for u in urls):
+            print(
+                f"\nAttention! The filehoster you are trying to download from ({host_name}) "
+                f"has a limit on maximum connections per IP address (workers), "
+                f"and that limit is {limit} workers.\n"
+                f"It is recommended to use the filehoster's maximum worker amount to reduce HTTP errors."
+            )
+            if sys.stdin.isatty():
+                try:
+                    ans = input(
+                        f"Do you want to continue using {args.workers} workers? [y/N] "
+                    ).strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    print()
+                    return False
+                if ans in {"y", "yes"}:
+                    continue
+            args.workers = limit
+            print(f"Using {limit} workers instead.")
+    return True
+
+
 def run_downloads(args: argparse.Namespace) -> int:
     urls = load_urls(args.input)
     if not urls:
         print(f"No URLs found in {args.input}")
+        return 0
+
+    if not check_hoster_worker_limits(urls, args):
         return 0
 
     args.output.mkdir(parents=True, exist_ok=True)
