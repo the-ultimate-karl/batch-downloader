@@ -1,4 +1,5 @@
-# Batch file downloader that reads URLs from a text file and downloads them concurrently
+# Batch file downloader that reads URLs from a text file and downloads them concurrently.
+# Run with no arguments for the interactive menu, or pass flags (-w 2 etc.) as before.
 
 from __future__ import annotations
 
@@ -25,68 +26,146 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+CURL = "curl.exe" if os.name == "nt" else "curl"
 INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 CURL_BIN = shutil.which("curl.exe") or shutil.which("curl")
 FUCKINGFAST_RE = re.compile(
     r"^https?://(?:www\.)?fuckingfast\.co/(?:f/)?([A-Za-z0-9]+)(?:/go)?(?:#.*)?$"
 )
 
+# Concurrency limits (hosts often throttle many parallel connections)
+DEFAULT_WORKERS = 4
+MAX_WORKERS = 16
 
+# Use fancy block characters when the console can show them, plain ASCII otherwise
+try:
+    "█░".encode(sys.stdout.encoding or "ascii")
+    BAR_FULL, BAR_EMPTY = "█", "░"
+except (UnicodeEncodeError, LookupError):
+    BAR_FULL, BAR_EMPTY = "#", "-"
+
+
+# Settings
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Download multiple URLs listed in a text file."
     )
-    parser.add_argument(
-        "-i",
-        "--input",
-        type=Path,
-        default=Path("links.txt"),
-        help="Path to text file containing one URL per line (default: links.txt)",
-    )
-    parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
-        default=Path("downloads"),
-        help="Directory to save downloaded files (default: downloads)",
-    )
-    parser.add_argument(
-        "-w",
-        "--workers",
-        type=int,
-        default=4,
-        help="Number of concurrent downloads (default: 4)",
-    )
-    parser.add_argument(
-        "-r",
-        "--retries",
-        type=int,
-        default=3,
-        help="Retry attempts per URL on failure (default: 3)",
-    )
-    parser.add_argument(
-        "-t",
-        "--timeout",
-        type=int,
-        default=30,
-        help="Connection timeout in seconds (default: 30)",
-    )
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite files that already exist in the output directory",
-    )
-    parser.add_argument(
-        "--referer",
-        default=None,
-        help="Optional Referer header to send with each request",
-    )
-    parser.add_argument(
-        "--cookie",
-        default=None,
-        help="Optional Cookie header string to send with each request",
-    )
+    parser.add_argument("-i", "--input", type=Path, default=Path("links.txt"),
+                        help="Path to text file containing one URL per line (default: links.txt)")
+    parser.add_argument("-o", "--output", type=Path, default=Path("downloads"),
+                        help="Directory to save downloaded files (default: downloads)")
+    parser.add_argument("-w", "--workers", type=int, default=DEFAULT_WORKERS,
+                        help=f"Number of concurrent downloads, 1-{MAX_WORKERS} "
+                             f"(default: {DEFAULT_WORKERS})")
+    parser.add_argument("-r", "--retries", type=int, default=3,
+                        help="Retry attempts per URL on failure (default: 3)")
+    parser.add_argument("-t", "--timeout", type=int, default=30,
+                        help="Connection timeout in seconds (default: 30)")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Overwrite files that already exist in the output directory")
+    parser.add_argument("--referer", default=None,
+                        help="Optional Referer header to send with each request")
+    parser.add_argument("--cookie", default=None,
+                        help="Optional Cookie header string to send with each request")
     return parser.parse_args(argv)
+
+
+def show_settings(args: argparse.Namespace) -> None:
+    rows = [
+        ("Input file", args.input.resolve()),
+        ("Download folder", args.output.resolve()),
+        ("Workers", f"{args.workers} (max {MAX_WORKERS})"),
+        ("Retries", args.retries),
+        ("Timeout (s)", args.timeout),
+        ("Overwrite", "yes" if args.overwrite else "no"),
+        ("Referer", args.referer or "(none)"),
+        ("Cookie", "(set)" if args.cookie else "(none)"),
+        ("Engine", "curl_cffi (browser impersonation)" if cffi_requests else f"{CURL}"),
+    ]
+    print("\n  Current settings")
+    print("  " + "-" * 60)
+    for label, value in rows:
+        print(f"  {label:<16} {value}")
+    print("  " + "-" * 60)
+
+
+def _ask(label: str, current, cast, display=None):
+    # Prompt until valid; Enter keeps the current value
+    shown = current if display is None else display
+    while True:
+        raw = input(f"  {label} [{shown}]: ").strip()
+        if not raw:
+            return current
+        try:
+            return cast(raw)
+        except ValueError as exc:
+            print(f"    Invalid value: {exc}")
+
+
+def _cast_pos_int(raw: str) -> int:
+    value = int(raw)
+    if value < 1:
+        raise ValueError("must be 1 or more")
+    return value
+
+
+def _cast_workers(raw: str) -> int:
+    value = int(raw)
+    if not 1 <= value <= MAX_WORKERS:
+        raise ValueError(f"must be between 1 and {MAX_WORKERS}")
+    return value
+
+
+def _cast_bool(raw: str) -> bool:
+    low = raw.lower()
+    if low in {"y", "yes", "true", "1"}:
+        return True
+    if low in {"n", "no", "false", "0"}:
+        return False
+    raise ValueError("enter y or n")
+
+
+def _cast_optional_str(raw: str) -> str | None:
+    return None if raw == "-" else raw
+
+
+def edit_settings(args: argparse.Namespace) -> None:
+    print("\n  Change settings for this session (press Enter to keep a value)")
+    print("  For Referer/Cookie, type - to clear the value.\n")
+    args.input = _ask("Input file", args.input, lambda r: Path(r.strip('"')))
+    args.output = _ask("Download folder", args.output, lambda r: Path(r.strip('"')))
+    args.workers = _ask(f"Workers (1-{MAX_WORKERS})", args.workers, _cast_workers)
+    args.retries = _ask("Retries", args.retries, _cast_pos_int)
+    args.timeout = _ask("Timeout (s)", args.timeout, _cast_pos_int)
+    args.overwrite = _ask("Overwrite existing (y/n)", args.overwrite, _cast_bool,
+                          display="yes" if args.overwrite else "no")
+    args.referer = _ask("Referer", args.referer, _cast_optional_str,
+                        display=args.referer or "(none)")
+    args.cookie = _ask("Cookie", args.cookie, _cast_optional_str,
+                       display="(set)" if args.cookie else "(none)")
+
+
+def interactive_menu(args: argparse.Namespace) -> bool:
+    # Returns True to start downloading, False to exit
+    print("=" * 64)
+    print("  Batch Downloader")
+    print("=" * 64)
+    while True:
+        show_settings(args)
+        choice = input("\n  Press Enter to start, type 'set' to change settings, or 'q' to quit: ")
+        choice = choice.strip().lower()
+        if choice == "":
+            if not args.input.exists():
+                print(f"\n  Input file not found: {args.input.resolve()}")
+                print("  Type 'set' to point to the right file.")
+                continue
+            return True
+        if choice == "set":
+            edit_settings(args)
+            continue
+        if choice in {"q", "quit", "exit"}:
+            return False
+        print("  Unknown option.")
 
 
 def load_urls(links_file: Path) -> list[str]:
@@ -133,13 +212,28 @@ def filename_from_headers(headers_text: str) -> str | None:
     return None
 
 
-def format_size(num_bytes: int) -> str:
+def format_size(num_bytes: float) -> str:
     size = float(num_bytes)
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{int(size)} B" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
-    return f"{size:.1f} GB"
+    return f"{size:.1f} TB"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or seconds > 99 * 3600:
+        return "--:--"
+    seconds = int(seconds)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def make_bar(frac: float, width: int) -> str:
+    frac = max(0.0, min(1.0, frac))
+    filled = int(round(width * frac))
+    return BAR_FULL * filled + BAR_EMPTY * (width - filled)
 
 
 def parse_total_bytes(hdr_path: Path, initial_bytes: int) -> int | None:
@@ -169,8 +263,9 @@ def parse_total_bytes(hdr_path: Path, initial_bytes: int) -> int | None:
     return None
 
 
+# Progress display
 class ProgressTracker:
-    # Thread-safe tracker for active downloads and terminal progress bar rendering
+    # Thread-safe tracker for active downloads, drawing a multi-line live dashboard
 
     def __init__(self, total_files: int) -> None:
         self.total_files = total_files
@@ -178,19 +273,29 @@ class ProgressTracker:
         self.failed_files = 0
         self.completed_bytes = 0
         self.known_done_files = 0
+        self.stopping = False
         self._lock = threading.Lock()
         self._active: dict[str, dict] = {}
-        self._last_len = 0
+        self._procs: set[subprocess.Popen] = set()
+        self._last_lines = 0
+        self._started = time.monotonic()
+        self._tty = sys.stdout.isatty()
+        if self._tty and os.name == "nt":
+            os.system("")  # enables ANSI escape handling in Windows 10+ consoles
 
     def start_item(self, key: str, name: str, part: Path, hdr: Path | None, initial: int) -> None:
+        now = time.monotonic()
         with self._lock:
             self._active[key] = {
                 "name": name,
                 "part": part,
                 "hdr": hdr,
-                "start": time.monotonic(),
                 "initial": initial,
+                "start": now,
                 "total": None,
+                "last_t": now,
+                "last_b": initial,
+                "speed": 0.0,
             }
 
     def set_total(self, key: str, total: int | None) -> None:
@@ -215,91 +320,124 @@ class ProgressTracker:
             if failed:
                 self.failed_files += 1
 
-    def clear_line(self) -> None:
-        if self._last_len > 0 and sys.stdout.isatty():
-            sys.stdout.write("\r" + (" " * self._last_len) + "\r")
+    def add_proc(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(proc)
+
+    def remove_proc(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def terminate_all(self) -> None:
+        # Tell every worker to stop and kill running curl processes
+        self.stopping = True
+        with self._lock:
+            procs = list(self._procs)
+        for p in procs:
+            try:
+                p.terminate()
+            except OSError:
+                pass
+
+    # Drawing
+    def clear(self) -> None:
+        # Erase the dashboard so normal print() output can go above it
+        if self._last_lines and self._tty:
+            sys.stdout.write(f"\x1b[{self._last_lines}A\x1b[J")
             sys.stdout.flush()
-            self._last_len = 0
+        self._last_lines = 0
 
     def render(self) -> None:
-        if not sys.stdout.isatty():
+        if not self._tty:
             return
         with self._lock:
-            done = self.done_files
-            total = self.total_files
+            done, total = self.done_files, self.total_files
             failed = self.failed_files
             completed_bytes = self.completed_bytes
             known_done_files = self.known_done_files
-            active_items = list(self._active.values())
+            items = list(self._active.values())
 
         now = time.monotonic()
+        cols = max(50, shutil.get_terminal_size((100, 24)).columns - 1)
+        bar_w = 24 if cols >= 90 else 14
+        lines: list[str] = []
+        total_speed = 0.0
         active_dl = 0
         active_expected = 0
         active_known_count = 0
-        total_speed = 0.0
-        parts_summary: list[str] = []
 
-        for item in active_items:
+        for it in items:
             try:
-                cur_bytes = item["part"].stat().st_size
+                cur = it["part"].stat().st_size
             except OSError:
-                cur_bytes = item["initial"]
-            exp_bytes = item["total"]
-            if exp_bytes is None and item["hdr"] is not None:
-                exp_bytes = parse_total_bytes(item["hdr"], item["initial"])
-            elapsed = max(now - item["start"], 0.1)
-            speed = max(cur_bytes - item["initial"], 0) / elapsed
+                cur = it["initial"]
+            # curl_cffi sets the total directly; for curl it comes from the header file
+            # (re-read each time because a redirect response can come first)
+            exp = it["total"]
+            if exp is None and it["hdr"] is not None:
+                exp = parse_total_bytes(it["hdr"], it["initial"])
+
+            dt = now - it["last_t"]
+            if dt >= 0.5:
+                inst = max(cur - it["last_b"], 0) / dt
+                it["speed"] = inst if it["speed"] == 0 else 0.6 * it["speed"] + 0.4 * inst
+                it["last_t"], it["last_b"] = now, cur
+            speed = it["speed"]
             total_speed += speed
-            active_dl += cur_bytes
+            active_dl += cur
 
-            short_name = item["name"]
-            if len(short_name) > 18:
-                short_name = "..." + short_name[-15:]
-
-            if exp_bytes and exp_bytes > 0:
-                active_expected += exp_bytes
+            name = it["name"]
+            name_w = 22
+            if len(name) > name_w:
+                name = name[: name_w - 3] + "..."
+            if exp and exp > 0:
+                active_expected += exp
                 active_known_count += 1
-                pct = min(100.0, (cur_bytes / exp_bytes) * 100.0)
-                parts_summary.append(f"{short_name} {pct:.0f}%")
+                frac = min(1.0, cur / exp)
+                eta = (exp - cur) / speed if speed > 1 else None
+                lines.append(
+                    f"  {name:<{name_w}} {make_bar(frac, bar_w)} {frac * 100:5.1f}% "
+                    f"{format_size(cur):>9}/{format_size(exp):<9} "
+                    f"{format_size(speed):>9}/s  ETA {format_eta(eta)}"
+                )
             else:
-                parts_summary.append(f"{short_name} {format_size(cur_bytes)}")
+                lines.append(
+                    f"  {name:<{name_w}} {make_bar(0, bar_w)}   ...  "
+                    f"{format_size(cur):>9}  connecting/unknown size"
+                )
 
+        # Overall progress by bytes, estimating the size of files that haven't started
         overall_dl = completed_bytes + active_dl
         known_total_bytes = completed_bytes + active_expected
         known_count = known_done_files + active_known_count
         remaining_unknown = max(0, total - failed - known_count)
 
-        bar_width = 18
         if known_count > 0 and known_total_bytes > 0:
             avg_size = known_total_bytes / known_count
             est_total = known_total_bytes + int(remaining_unknown * avg_size)
             frac = min(1.0, overall_dl / max(est_total, 1))
-            filled = int(bar_width * frac)
-            bar = "#" * filled + "-" * (bar_width - filled)
             prefix = "~" if remaining_unknown > 0 else ""
-            pct_str = f"{frac * 100:5.1f}% ({format_size(overall_dl)}/{prefix}{format_size(est_total)})"
+            detail = (f"{frac * 100:5.1f}% "
+                      f"({format_size(overall_dl)}/{prefix}{format_size(est_total)})")
         else:
             frac = done / max(total, 1)
-            filled = int(bar_width * frac)
-            bar = "#" * filled + "-" * (bar_width - filled)
-            pct_str = f"{format_size(overall_dl)} active"
+            detail = f"{format_size(overall_dl)} downloaded"
 
-        speed_str = f"{format_size(int(total_speed))}/s"
-        active_str = " | ".join(parts_summary[:3])
-        if len(parts_summary) > 3:
-            active_str += f" (+{len(parts_summary) - 3})"
+        elapsed = now - self._started
+        header = (f"  Overall {make_bar(frac, bar_w)} {detail}  {done}/{total} files  "
+                  f"{format_size(total_speed)}/s  elapsed {format_eta(elapsed)}")
+        lines.insert(0, header)
+        lines.insert(1, "  " + "-" * min(cols - 2, 78))
+        lines.append("  Press Ctrl+C to stop (partial downloads resume next run)")
 
-        line = f"[{done}/{total}] [{bar}] {pct_str} @ {speed_str}"
-        if active_str:
-            line += f" | {active_str}"
-
-        cols = max(40, shutil.get_terminal_size((100, 24)).columns - 1)
-        if len(line) > cols:
-            line = line[: cols - 3] + "..."
-        pad = " " * max(0, self._last_len - len(line))
-        sys.stdout.write(f"\r{line}{pad}")
+        lines = [ln if len(ln) <= cols else ln[: cols - 3] + "..." for ln in lines]
+        out = ""
+        if self._last_lines:
+            out += f"\x1b[{self._last_lines}A\x1b[J"
+        out += "\n".join(lines) + "\n"
+        sys.stdout.write(out)
         sys.stdout.flush()
-        self._last_len = len(line)
+        self._last_lines = len(lines)
 
 
 def resolve_fuckingfast_url(url: str, timeout: int, cookie: str | None = None) -> str:
@@ -446,6 +584,8 @@ def _download_with_cffi(
             mode = "ab" if status_code == 206 and initial_bytes > 0 else "wb"
             with open(part_path, mode) as f:
                 for chunk in resp.iter_content(chunk_size=64 * 1024):
+                    if tracker and tracker.stopping:
+                        raise RuntimeError("cancelled")
                     if chunk:
                         f.write(chunk)
 
@@ -471,7 +611,7 @@ def download_one(
     cookie: str | None,
     tracker: ProgressTracker | None = None,
 ) -> tuple[str, str]:
-    # Resolve and download a single URL using curl.exe, returning (status, message)
+    # Resolve and download a single URL (curl_cffi if installed, else curl)
     suggested_name = filename_from_url(url)
     existing_dest = output_dir / suggested_name
     if suggested_name != "downloaded_file" and existing_dest.exists() and not overwrite:
@@ -483,6 +623,8 @@ def download_one(
     effective_referer = referer or ("https://fuckingfast.co/" if is_ff else None)
 
     for attempt in range(1, retries + 1):
+        if tracker and tracker.stopping:
+            return ("FAIL", f"{url} -> cancelled")
         try:
             direct_url = resolve_fuckingfast_url(url, timeout, cookie) if is_ff else url
             part_path = output_dir / f"{suggested_name}.part"
@@ -549,7 +691,13 @@ def download_one(
                     encoding="utf-8",
                     errors="replace",
                 )
-                stdout_data, stderr_data = proc.communicate()
+                if tracker:
+                    tracker.add_proc(proc)
+                try:
+                    stdout_data, stderr_data = proc.communicate()
+                finally:
+                    if tracker:
+                        tracker.remove_proc(proc)
                 if proc.returncode != 0:
                     raise RuntimeError(
                         f"curl failed (exit {proc.returncode}): {stderr_data.strip()}"
@@ -598,78 +746,96 @@ def download_one(
                     except OSError:
                         pass
         except Exception as exc:
-            if attempt == retries:
+            if (tracker and tracker.stopping) or attempt == retries:
                 return ("FAIL", f"{url} -> {exc}")
             time.sleep(2 * attempt)
 
     return ("FAIL", f"{url} -> exhausted retries")
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-
-    if args.workers < 1:
-        print("Error: --workers must be >= 1", file=sys.stderr)
-        return 2
-    if args.retries < 1:
-        print("Error: --retries must be >= 1", file=sys.stderr)
-        return 2
-
-    if cffi_requests is None and CURL_BIN is None:
-        print(
-            "Error: neither 'curl_cffi' nor 'curl' was found. Install curl or run: pip install curl_cffi",
-            file=sys.stderr,
-        )
-        return 1
-
-    if not args.input.exists():
-        print(f"Error: input file not found: {args.input}", file=sys.stderr)
-        return 1
-
+def run_downloads(args: argparse.Namespace) -> int:
     urls = load_urls(args.input)
     if not urls:
         print(f"No URLs found in {args.input}")
         return 0
 
     args.output.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading {len(urls)} URL(s) to '{args.output}' ({args.workers} workers)...")
+    print(f"\nDownloading {len(urls)} URL(s) to '{args.output.resolve()}' ({args.workers} workers)...")
+    print("Press Ctrl+C to stop. Partial downloads resume next run.\n")
 
     tracker = ProgressTracker(len(urls))
     counts = {"OK": 0, "SKIP": 0, "FAIL": 0}
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        pending = {
-            pool.submit(
-                download_one,
-                url,
-                args.output,
-                args.retries,
-                args.timeout,
-                args.overwrite,
-                args.referer,
-                args.cookie,
-                tracker,
-            )
-            for url in urls
-        }
+    pool = ThreadPoolExecutor(max_workers=args.workers)
+    pending = {
+        pool.submit(
+            download_one, url, args.output, args.retries, args.timeout,
+            args.overwrite, args.referer, args.cookie, tracker,
+        )
+        for url in urls
+    }
+    try:
         while pending:
-            done_set, pending = wait(
-                pending, timeout=0.25, return_when=FIRST_COMPLETED
-            )
+            done_set, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
             if done_set:
-                tracker.clear_line()
+                tracker.clear()
                 for fut in done_set:
                     status, detail = fut.result()
                     counts[status] += 1
                     tracker.mark_done(failed=(status == "FAIL"))
-                    print(f"[{status}] {detail}")
+                    print(f"[{status:<4}] {detail}")
             if pending:
                 tracker.render()
-    tracker.clear_line()
+        tracker.clear()
+    except KeyboardInterrupt:
+        tracker.clear()
+        print("\nCancelling... partial files (.part) are kept and will resume next run.")
+        tracker.terminate_all()
+        pool.shutdown(wait=True, cancel_futures=True)
+        return 130
+    pool.shutdown(wait=True)
 
     print(
-        f"Done: {counts['OK']} downloaded, {counts['SKIP']} skipped, {counts['FAIL']} failed."
+        f"\nDone: {counts['OK']} downloaded, {counts['SKIP']} skipped, "
+        f"{counts['FAIL']} failed in {format_eta(time.monotonic() - tracker._started)}."
     )
     return 1 if counts["FAIL"] > 0 else 0
+
+
+# Entry point
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+
+    # No flags -> interactive mode (double-click or plain `python batch_downloader.py`)
+    interactive = len(argv) == 0
+    args = parse_args(argv)
+
+    if interactive:
+        try:
+            if not interactive_menu(args):
+                return 0
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 0
+    else:
+        if not 1 <= args.workers <= MAX_WORKERS:
+            print(f"Error: --workers must be between 1 and {MAX_WORKERS}", file=sys.stderr)
+            return 2
+        if args.retries < 1:
+            print("Error: --retries must be >= 1", file=sys.stderr)
+            return 2
+        if not args.input.exists():
+            print(f"Error: input file not found: {args.input}", file=sys.stderr)
+            return 1
+
+    code = run_downloads(args)
+
+    if interactive:
+        try:
+            input("\nPress Enter to exit...")
+        except (KeyboardInterrupt, EOFError):
+            pass
+    return code
 
 
 if __name__ == "__main__":
